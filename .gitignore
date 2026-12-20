@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.o
+*.obj
+*.lib
+*.exp
+*.dll
+build/
+dist/
+*.egg-info/
+pascal_dp4a/build/
+.venv/

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pascal-dp4a"
+version = "0.1.0"
+description = "GP102 / Pascal (sm_61) microarchitecture-optimized DP4A (INT8 -> FP32) CUDA training kernels for PyTorch & LoRA fine-tuning"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Muskwak" }]
+keywords = ["cuda", "pascal", "sm_61", "tesla-p40", "dp4a", "pytorch", "lora", "int8"]
+dependencies = ["torch>=2.4.0"]
+
+[tool.setuptools.packages.find]
+include = ["pascal_dp4a*"]
+
+[tool.setuptools.package-data]
+pascal_dp4a = ["*.cu", "*.cuh", "*.cpp", "*.h"]
