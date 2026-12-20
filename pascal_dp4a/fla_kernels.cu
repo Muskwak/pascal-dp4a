@@ -368,12 +368,12 @@ void gp102_gated_delta_bwd_kernel(
         float4 s2 = make_float4(cr0.z, cr1.z, cr2.z, cr3.z);
         float4 s3 = make_float4(cr0.w, cr1.w, cr2.w, cr3.w);
 
-        float min_g = 0.f;
+        float sum_g = 0.f;
         for (int dt = 0; dt < c_len; ++dt) {
             const float4 k4 = smem_k[dt][tx];
             const float4 v4 = smem_v[dt][ty];
             const float g_val = smem_g[dt];
-            min_g = fminf(min_g, g_val);
+            sum_g += g_val;
             const float gamma = __expf(g_val);
             const float bt = smem_b[dt];
 
@@ -404,7 +404,9 @@ void gp102_gated_delta_bwd_kernel(
         }
         __syncthreads();
 
-        const bool can_unstep = (min_g >= -4.0f);
+        // Cumulative amplification over chunk is exp(-sum_g); require sum_g >= -3.5f (<= 33x)
+        // for O(1) un-stepping, else use exact zero-division recompute from checkpoint!
+        const bool can_unstep = (sum_g >= -3.5f);
 
         // 3. Walk backward dt = c_len - 1 .. 0
         for (int dt = c_len - 1; dt >= 0; --dt) {
