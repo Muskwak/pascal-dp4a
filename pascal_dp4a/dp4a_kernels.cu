@@ -750,8 +750,8 @@ __global__ void causal_conv1d_silu_fwd_kernel(
     int L,
     int W
 ) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
-    int bc = blockIdx.y;
+    int t = blockIdx.y * blockDim.x + threadIdx.x;
+    int bc = blockIdx.x;
     if (t >= L || bc >= B * C) return;
     int c = bc % C;
 
@@ -785,8 +785,8 @@ __global__ void causal_conv1d_silu_bwd_dx_kernel(
     int L,
     int W
 ) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
-    int bc = blockIdx.y;
+    int t = blockIdx.y * blockDim.x + threadIdx.x;
+    int bc = blockIdx.x;
     if (t >= L || bc >= B * C) return;
     int c = bc % C;
 
@@ -813,8 +813,8 @@ __global__ void causal_conv1d_bwd_gather_dx_kernel(
     int L,
     int W
 ) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
-    int bc = blockIdx.y;
+    int t = blockIdx.y * blockDim.x + threadIdx.x;
+    int bc = blockIdx.x;
     if (t >= L || bc >= B * C) return;
     int c = bc % C;
 
@@ -1044,7 +1044,7 @@ torch::Tensor causal_conv1d_silu_fwd_cuda(
     }
 
     dim3 block(256);
-    dim3 grid((L + 255) / 256, B * C);
+    dim3 grid(B * C, (L + 255) / 256);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     causal_conv1d_silu_fwd_kernel<<<grid, block, 0, stream>>>(
         x.data_ptr<float>(),
@@ -1080,7 +1080,7 @@ std::tuple<torch::Tensor, torch::Tensor> causal_conv1d_silu_bwd_cuda(
     }
 
     dim3 block(256);
-    dim3 grid((L + 255) / 256, B * C);
+    dim3 grid(B * C, (L + 255) / 256);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     causal_conv1d_silu_bwd_dx_kernel<<<grid, block, 0, stream>>>(
         grad_out.data_ptr<float>(),
