@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -11,18 +10,15 @@ _THIS_DIR = Path(__file__).resolve().parent
 
 
 def _ensure_msvc_env() -> None:
-    """Auto-load Visual Studio x64 MSVC environment on Windows if cl.exe is not already on PATH."""
-    if os.name != "nt" or shutil.which("cl"):
+    """Load VS2022 x64 MSVC environment into current process if cl.exe isn't on PATH."""
+    if os.name != "nt":
         return
-    candidates = [
-        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"),
-        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"),
-        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"),
-        Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"),
-        Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat"),
-    ]
-    vcvars = next((p for p in candidates if p.exists()), None)
-    if vcvars is None:
+    import shutil
+
+    if shutil.which("cl"):
+        return
+    vcvars = Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat")
+    if not vcvars.exists():
         return
     cmd = f'cmd /c ""{vcvars}" >nul && set"'
     out = subprocess.check_output(cmd, shell=True, text=True, errors="ignore")
@@ -34,7 +30,7 @@ def _ensure_msvc_env() -> None:
 
 
 def load_pascal_dp4a_ext(verbose: bool = False) -> Any:
-    """JIT-compile (and cache) the Pascal sm_61 DP4A CUDA extension."""
+    """JIT-compile (and cache) the sm_61 DP4A CUDA extension into pascal_dp4a/build/."""
     global _EXT
     if _EXT is not None:
         return _EXT
@@ -62,3 +58,10 @@ def load_pascal_dp4a_ext(verbose: bool = False) -> Any:
         verbose=verbose,
     )
     return _EXT
+
+
+from .fla_ops import (  # noqa: E402,F401
+    gp102_gated_delta_rule,
+    load_pascal_fla_ext,
+    patch_qwen35_fla_with_pascal,
+)

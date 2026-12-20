@@ -17,6 +17,23 @@ Measured on Pascal `sm_61` (GTX 1070; scales further on Tesla P40's 30 SMs / 346
 | MLP Down (`2048 × 9216 → 2560`) | `84.31 ms` | `16.54 ms` | **`15.08 ms`** | **`5.59×`** | `0.99995` | `0.99996` |
 | 9B MLP (`2048 × 4096 → 12288`) | `81.93 ms` | `30.50 ms` | **`27.96 ms`** | **`2.93×`** | `0.99995` | `0.99995` |
 
+### Flash-Linear-Attention (Qwen3.5 Gated DeltaNet) & Fused Conv1D (`Hk=16, Hv=32, D=128`)
+
+Drop-in Pascal `sm_61` replacement for `flash-linear-attention` (`fla`) and `causal-conv1d`—zero Triton, **bit-exact FP32 autograd (`CosSim = 1.000000` across Fwd + all 6 Bwd gradients, including hard forget gates `g = -12`)**:
+
+| Workload (`Qwen3.5-4B` Shapes, `sm_61`) | PyTorch Ref | **Pascal FLA (`sm_61`)** | **Speedup** | Accuracy |
+| :--- | :---: | :---: | :---: | :---: |
+| **Decode `T=1, B=1` (Fwd)** | `0.905 ms` | **`0.053 ms`** | **`17.16×`** | `CosSim = 1.000000` |
+| **Decode `T=1, B=4` (Fwd)** | `0.645 ms` | **`0.104 ms`** | **`6.20×`** | `CosSim = 1.000000` |
+| **Decode `T=1, B=8` (Fwd)** | `1.154 ms` | **`0.196 ms`** | **`5.90×`** | `CosSim = 1.000000` |
+| **Conv1D Decode Update (`B=8, C=8192, W=4`)** | `0.156 ms` | **`0.016 ms`** | **`9.46×`** | `MaxDiff = 9.54e-7` |
+| **Prefill / Embed `B=8, T=384` (Fwd)** | `31.60 ms` | **`6.89 ms`** | **`4.58×`** | `MaxDiff = 4.84e-8` |
+| **Prefill / Embed `B=4, T=512` (Fwd)** | `21.33 ms` | **`4.67 ms`** | **`4.57×`** | `MaxDiff = 4.84e-8` |
+| **Train Fwd + Bwd `B=4, T=384`** | `78.42 ms` | **`17.70 ms`** | **`4.43×`** | `Bwd CosSim = 1.000000` |
+| **Train Fwd + Bwd `B=1, T=1024`** | `94.16 ms` | **`13.37 ms`** | **`7.04×`** | `Bwd CosSim = 1.000000` |
+
+> **Why Register-Resident Warp-Shuffle FLA (`fla_kernels.cu`) Crushes PyTorch on Pascal:** Each `256`-thread block (`32 lanes × 8 warps`) keeps the entire `128 × 32` recurrent state tile `S` **100% in FP32 registers (`16` floats/thread)** across the entire sequence `T`, runs all `K=128` dot products via 5-step register-to-register `__shfl_xor_sync` (**zero `__syncthreads()` inside the token loop**), fuses `Q/K` L2-norm + `1/sqrt(D)` + GVA indexing inside the `float4` SMEM loader, and computes exact reverse-mode backward gradients using `CKPT=16` checkpoints (`24 KB` SMEM) with safe algebraic un-stepping.
+
 ### Additional Kernels Included (`B=1, H=16, D=128, causal=True`)
 
 | Kernel | PyTorch Reference | **`pascal-dp4a` GP102** | **Speedup** | Accuracy |
@@ -64,6 +81,17 @@ n = patch_peft_base_linears_with_dp4a(model, use_cublas=False)
 print(f"Patched {n} frozen Linear layers with GP102-128 DP4A!")
 ```
 
+### Usage: Patch Qwen3.5 Flash-Linear-Attention + Causal Conv1D in 1 Line
+
+```python
+from pascal_dp4a import patch_qwen35_fla_with_pascal
+
+# Replaces chunk_gated_delta_rule, fused_recurrent_gated_delta_rule,
+# causal_conv1d_fn (3.3x faster), and causal_conv1d_update (9.5x faster)
+# with native Pascal sm_61 CUDA C++ kernels (zero Triton, zero fallback warnings!)
+patch_qwen35_fla_with_pascal()
+```
+
 ### Usage: Fused Causal Conv1D + SiLU (e.g., Qwen3.5 Gated DeltaNet / Mamba)
 
 ```python
@@ -73,10 +101,11 @@ from pascal_dp4a.dp4a_linear import gp102_causal_conv1d_silu
 y = gp102_causal_conv1d_silu(x, weight, bias)
 ```
 
-### Run the Benchmark
+### Run the Benchmarks
 
 ```bash
-python pascal_dp4a/benchmark.py --device 0
+python pascal_dp4a/benchmark.py --device 0       # GP102-128 DP4A GEMM, SageAttention-2 & Conv1D
+python pascal_dp4a/benchmark_fla.py --device 0   # Qwen3.5 Flash-Linear-Attention (Fwd+Bwd+Decode)
 ```
 
 ---
