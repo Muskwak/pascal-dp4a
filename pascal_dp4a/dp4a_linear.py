@@ -33,7 +33,7 @@ class _Dp4aFrozenLinearFn(torch.autograd.Function):
         orig_shape = x.shape
         x2d = x.reshape(-1, orig_shape[-1]).contiguous()
         x_q, x_scale = ext.quantize_rowwise(x2d)
-        if use_cublas:
+        if use_cublas or x2d.size(0) < 32:
             out = ext.dp4a_gemm_cublas(x_q, w_q, x_scale, w_scale, bias)
         else:
             out = ext.dp4a_gemm_gp102(x_q, w_q, x_scale, w_scale, bias)
@@ -48,7 +48,7 @@ class _Dp4aFrozenLinearFn(torch.autograd.Function):
         ext = load_pascal_dp4a_ext()
         g2d = grad_output.reshape(-1, grad_output.size(-1)).contiguous()
         g_q, g_scale = ext.quantize_rowwise(g2d)
-        if ctx.use_cublas:
+        if ctx.use_cublas or g2d.size(0) < 32:
             dx = ext.dp4a_gemm_cublas(g_q, wt_q, g_scale, wt_scale, None)
         else:
             dx = ext.dp4a_gemm_gp102(g_q, wt_q, g_scale, wt_scale, None)
@@ -62,23 +62,27 @@ class Dp4aFrozenLinear(nn.Module):
     def __init__(self, linear: nn.Linear, use_cublas: bool = False):
         super().__init__()
         assert not linear.weight.requires_grad, "Dp4aFrozenLinear is for frozen base weights (e.g., inside LoRA)."
-        w = linear.weight.detach().float()
-        out_f, in_f = w.shape
+        out_f, in_f = linear.weight.shape
         assert (in_f % 4 == 0) and (out_f % 4 == 0), f"Shape ({out_f}, {in_f}) must be divisible by 4 for DP4A"
 
         self.in_features = in_f
         self.out_features = out_f
         self.use_cublas = use_cublas
 
-        # Quantize W [N, K] for forward AND W^T [K, N] for backward (both per-row symmetric INT8)
-        w_amax = w.abs().amax(dim=1).clamp(min=1e-8)
-        w_scale = w_amax / 127.0
-        w_q = torch.round(w / w_scale.unsqueeze(1)).clamp(-127, 127).to(torch.int8).contiguous()
+        with torch.no_grad():
+            w = linear.weight.detach().float()
+            # Quantize W [N, K] for forward
+            w_amax = w.abs().amax(dim=1).clamp(min=1e-8)
+            w_scale = (w_amax / 127.0).contiguous()
+            w_q = torch.round(w / w_scale.unsqueeze(1)).clamp(-127, 127).to(torch.int8).contiguous()
 
-        wt = w.t().contiguous()
-        wt_amax = wt.abs().amax(dim=1).clamp(min=1e-8)
-        wt_scale = wt_amax / 127.0
-        wt_q = torch.round(wt / wt_scale.unsqueeze(1)).clamp(-127, 127).to(torch.int8).contiguous()
+            # Quantize W^T [K, N] for backward
+            wt = w.t().contiguous()
+            del w
+            wt_amax = wt.abs().amax(dim=1).clamp(min=1e-8)
+            wt_scale = (wt_amax / 127.0).contiguous()
+            wt_q = torch.round(wt / wt_scale.unsqueeze(1)).clamp(-127, 127).to(torch.int8).contiguous()
+            del wt
 
         self.register_buffer("w_q", w_q)
         self.register_buffer("w_scale", w_scale)
@@ -103,42 +107,52 @@ def patch_peft_base_linears_with_dp4a(
     """
     Walk a PEFT LoRA model and swap every frozen base `nn.Linear` (inside LoraLayer.base_layer
     or standalone frozen Linear layers) with `Dp4aFrozenLinear`.
-    Cuts base weight VRAM by 50% (4B/param -> 2B/param) and accelerates fwd+bwd via sm_61 DP4A!
+    Avoids holding a list of all modules so replaced FP32 weights are freed IMMEDIATELY per layer!
     """
     replaced = 0
-    for full_name, module in list(model.named_modules()):
-        if any(sk in full_name for sk in skip_names):
-            continue
-        # Handle PEFT LoraLayer wrapping `.base_layer`
-        if hasattr(module, "base_layer") and isinstance(module.base_layer, nn.Linear):
-            lin = module.base_layer
-            if (
-                not lin.weight.requires_grad
-                and lin.weight.is_cuda
-                and lin.in_features % 4 == 0
-                and lin.out_features % 4 == 0
-                and lin.in_features >= 256
-                and lin.out_features >= 256
-            ):
-                module.base_layer = Dp4aFrozenLinear(lin, use_cublas=use_cublas)
-                replaced += 1
+
+    def _can_patch(lin: nn.Module) -> bool:
+        return (
+            isinstance(lin, nn.Linear)
+            and not lin.weight.requires_grad
+            and lin.weight.is_cuda
+            and lin.in_features % 4 == 0
+            and lin.out_features % 4 == 0
+            and lin.in_features >= 256
+            and lin.out_features >= 256
+        )
+
+    def _recurse(module: nn.Module, prefix: str) -> None:
+        nonlocal replaced
+        if any(sk in prefix for sk in skip_names):
+            return
+        if hasattr(module, "base_layer") and _can_patch(module.base_layer):
+            old_lin = module.base_layer
+            new_lin = Dp4aFrozenLinear(old_lin, use_cublas=use_cublas)
+            module.base_layer = new_lin
+            del old_lin
+            replaced += 1
+            if replaced % 16 == 0 and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return
+        for child_name in list(module._modules.keys()):
+            child = module._modules[child_name]
+            if child is None:
                 continue
-        # Handle standalone frozen Linear children (e.g., untargeted MLP/proj layers)
-        for child_name, child in list(module.named_children()):
-            child_full = f"{full_name}.{child_name}" if full_name else child_name
+            child_full = f"{prefix}.{child_name}" if prefix else child_name
             if any(sk in child_full for sk in skip_names) or child_name == "base_layer":
                 continue
-            if (
-                isinstance(child, nn.Linear)
-                and not child.weight.requires_grad
-                and child.weight.is_cuda
-                and child.in_features % 4 == 0
-                and child.out_features % 4 == 0
-                and child.in_features >= 256
-                and child.out_features >= 256
-            ):
-                setattr(module, child_name, Dp4aFrozenLinear(child, use_cublas=use_cublas))
+            if _can_patch(child):
+                new_lin = Dp4aFrozenLinear(child, use_cublas=use_cublas)
+                module._modules[child_name] = new_lin
+                del child
                 replaced += 1
+                if replaced % 16 == 0 and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            else:
+                _recurse(child, child_full)
+
+    _recurse(model, "")
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return replaced
