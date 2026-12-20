@@ -326,152 +326,412 @@ __global__ void dequant_i32_to_fp32_vec4_kernel(
 }
 
 // ----------------------------------------------------------------------------
-// Kernel 4: Shared-Memory Tiled (32x32) Pascal DP4A SageAttention Forward
-// Tiles Bc=32 keys & values into GP102 shared memory (32x fewer global K/V reads!),
-// computes QK^T via __dp4a, online FP32 softmax, and tiled PV accumulation.
-// Optimized for head_dim D = 128 (standard for Qwen3.5 / Llama / Qwen3).
+// Helper Kernel: Single-Launch Fused K (per-row) + V (per-64-tile per-col) INT8 Quantizer
+// Input K, V: [BH, Sk, 128] (fp32)
+//   -> K_q: [BH, Sk, 32] (int32 packed 4xint8), K_sc: [BH, Sk]
+//   -> V_q: [BH, num_tiles, 16, 128] (int32 packed 4xint8 along 64-key tile), V_sc: [BH, num_tiles, 128]
+// Single kernel launch (O(Sk)), cutting K+V global memory traffic inside attention by 4x!
 // ----------------------------------------------------------------------------
-constexpr int SA_BR = 32;
-constexpr int SA_BC = 32;
-constexpr int SA_D = 128;
-constexpr int SA_D4 = SA_D / 4; // 32 int32 words per head
+constexpr int SA2_BR = 64;
+constexpr int SA2_BC = 64;
+constexpr int SA2_D = 128;
+constexpr int SA2_D4 = SA2_D / 4;   // 32 int32 words
+constexpr int SA2_BC4 = SA2_BC / 4; // 16 int32 words
 
-__global__ void __launch_bounds__(128, 2) dp4a_sage_attn_tiled_d128_fwd_kernel(
-    const int32_t* __restrict__ Q_p,     // [BH, Sq, 32]
-    const int32_t* __restrict__ K_p,     // [BH, Sk, 32]
-    const float* __restrict__ V,         // [BH, Sk, 128]
-    const float* __restrict__ Q_scale,   // [BH, Sq]
-    const float* __restrict__ K_scale,   // [BH, Sk]
-    float* __restrict__ O,               // [BH, Sq, 128]
+__global__ void quantize_kv_tiles_d128_kernel(
+    const float* __restrict__ K,     // [BH, Sk, 128]
+    const float* __restrict__ V,     // [BH, Sk, 128]
+    int32_t* __restrict__ K_q,       // [BH, Sk, 32]
+    float* __restrict__ K_sc,        // [BH, Sk]
+    int32_t* __restrict__ V_q,       // [BH, num_tiles, 16, 128]
+    float* __restrict__ V_sc,        // [BH, num_tiles, 128]
+    int Sk,
+    int num_tiles
+) {
+    // Grid: (num_tiles, BH), Block: 256 threads
+    // 1. K quantization: 64 rows x 4 threads/row (each thread handles 32 floats = 8 float4)
+    const int bh = blockIdx.y;
+    const int tile = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255
+    const int kb = tile * SA2_BC;
+
+    {
+        int kr = tid >> 2;      // 0..63
+        int ksub = tid & 3;     // 0..3
+        int kg = kb + kr;
+        if (kg < Sk) {
+            const float4* k4 = reinterpret_cast<const float4*>(
+                K + (static_cast<int64_t>(bh) * Sk + kg) * SA2_D + ksub * 32
+            );
+            float kf[32];
+            float lmax = 0.0f;
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                float4 v = __ldg(k4 + u);
+                kf[u * 4 + 0] = v.x; lmax = fmaxf(lmax, fabsf(v.x));
+                kf[u * 4 + 1] = v.y; lmax = fmaxf(lmax, fabsf(v.y));
+                kf[u * 4 + 2] = v.z; lmax = fmaxf(lmax, fabsf(v.z));
+                kf[u * 4 + 3] = v.w; lmax = fmaxf(lmax, fabsf(v.w));
+            }
+            lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 1));
+            lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 2));
+            float inv_sc = (lmax > 1e-8f) ? (127.0f / lmax) : 0.0f;
+            if (ksub == 0) K_sc[static_cast<int64_t>(bh) * Sk + kg] = (lmax > 1e-8f) ? (lmax / 127.0f) : 1.0f;
+
+            int32_t* kq_out = K_q + (static_cast<int64_t>(bh) * Sk + kg) * SA2_D4 + ksub * 8;
+            int32_t packed[8];
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                char4 k4b;
+                k4b.x = quant_clip_i8(kf[w * 4 + 0] * inv_sc);
+                k4b.y = quant_clip_i8(kf[w * 4 + 1] * inv_sc);
+                k4b.z = quant_clip_i8(kf[w * 4 + 2] * inv_sc);
+                k4b.w = quant_clip_i8(kf[w * 4 + 3] * inv_sc);
+                packed[w] = *reinterpret_cast<int32_t*>(&k4b);
+            }
+            *reinterpret_cast<int4*>(kq_out + 0) = make_int4(packed[0], packed[1], packed[2], packed[3]);
+            *reinterpret_cast<int4*>(kq_out + 4) = make_int4(packed[4], packed[5], packed[6], packed[7]);
+        }
+    }
+
+    // 2. V quantization: 128 cols x 2 halves (each thread handles 32 keys of 1 col)
+    __shared__ float v_half_max[2][SA2_D];
+    {
+        int c = tid & 127;     // 0..127 (100% coalesced across all warps!)
+        int half = tid >> 7;   // 0 (keys 0..31) or 1 (keys 32..63)
+        int k_start = kb + half * 32;
+        const float* v_base = V + static_cast<int64_t>(bh) * Sk * SA2_D + c;
+
+        float vf[32];
+        float lmax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            int kg = k_start + j;
+            float val = (kg < Sk) ? __ldg(v_base + static_cast<int64_t>(kg) * SA2_D) : 0.0f;
+            vf[j] = val;
+            lmax = fmaxf(lmax, fabsf(val));
+        }
+        v_half_max[half][c] = lmax;
+        __syncthreads();
+        float cmax = fmaxf(v_half_max[0][c], v_half_max[1][c]);
+        float inv_sc = (cmax > 1e-8f) ? (127.0f / cmax) : 0.0f;
+
+        int64_t tile_idx = static_cast<int64_t>(bh) * num_tiles + tile;
+        if (half == 0) V_sc[tile_idx * SA2_D + c] = (cmax > 1e-8f) ? (cmax / 127.0f) : 0.0f;
+        int32_t* vq_base = V_q + tile_idx * (SA2_BC4 * SA2_D) + (half * 8) * SA2_D + c;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            char4 v4b;
+            v4b.x = quant_clip_i8(vf[w * 4 + 0] * inv_sc);
+            v4b.y = quant_clip_i8(vf[w * 4 + 1] * inv_sc);
+            v4b.z = quant_clip_i8(vf[w * 4 + 2] * inv_sc);
+            v4b.w = quant_clip_i8(vf[w * 4 + 3] * inv_sc);
+            vq_base[w * SA2_D] = *reinterpret_cast<int32_t*>(&v4b);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: GP102-Tuned 64x64 Pascal DP4A SageAttention-2 (BOTH QK^T + PV on DP4A!)
+//
+// Microarchitecture optimizations:
+//   - Br=64 x Bc=64 tile -> halves barriers/softmax/rescales & doubles QK^T intensity!
+//   - Q quantized on-the-fly ONCE per block; K+V pre-quantized in 1 fused launch!
+//   - Phase 1 (QK^T): 4x4 micro-tile using TWO LDS.128 loads per 16 __dp4a (8:1 ratio!)
+//   - Softmax: 1 warp per row processing 2 keys/lane (64 keys), analytical p_max = exp(m_blk - m_new)
+//   - Phase 2 (PV): 4x8 micro-tile using THREE LDS.128 loads per 32 __dp4a (10.7:1 ratio!)
+//   - 35.2 KB overlapped SMEM (< 48 KB on GP102/GP104).
+// ----------------------------------------------------------------------------
+__global__ void __launch_bounds__(256, 1) dp4a_sage_attn_v2_d128_fwd_kernel(
+    const float* __restrict__ Q,       // [BH, Sq, 128] (quantized ONCE on entry!)
+    const int32_t* __restrict__ K_p,   // [BH, Sk, 32]
+    const int32_t* __restrict__ V_p,   // [BH, num_tiles, 16, 128]
+    const float* __restrict__ K_sc,    // [BH, Sk]
+    const float* __restrict__ V_sc,    // [BH, num_tiles, 128]
+    float* __restrict__ O,             // [BH, Sq, 128]
     int Sq,
     int Sk,
+    int num_tiles,
     float sm_scale,
     bool causal
 ) {
-    // 4 warps (128 threads): each warp processes 8 query rows (total 32 query rows per block)
-    //Wait: 1 warp = 32 threads; let's assign 1 thread per query row? Better: 128 threads = 4 warps,
-    // each warp owns 8 queries, or 1 block = 128 threads owning 32 queries (4 threads per query)!
-    // Even cleaner & faster on GP102: 32 threads = 1 warp handles 1 query? No, 128 threads = 32 queries x 4 threads!
-    // Actually: 1 thread per query row (32 threads) would only be 1 warp.
-    // 4 threads per query row across 32 queries = 128 threads (4 warps):
-    //   - Each thread holds 8 int32 words of Q (8*4=32 dims) and 32 FP32 output elems of O!
-    //   - 4-thread butterfly reduction (__shfl_xor_sync with mask 1, 2) takes ONLY 2 shuffles!
-    __shared__ int32_t K_s[SA_BC][SA_D4 + 1]; // 32 * 33 * 4B = 4.2 KB
-    __shared__ float   V_s[SA_BC][SA_D + 1];  // 32 * 129 * 4B = 16.5 KB
-    __shared__ float   Ksc_s[SA_BC];
+    __shared__ __align__(16) int32_t Q_s[SA2_D4][SA2_BR + 4];      // 32 * 68 * 4B = 8,704 B
+    __shared__ __align__(16) union {
+        int32_t K_s[SA2_D4][SA2_BC + 4];                           // 32 * 68 * 4B = 8,704 B
+        int32_t P_s[SA2_BC4][SA2_BR + 4];                          // 16 * 68 * 4B = 4,352 B
+    } u_kp;
+    __shared__ __align__(16) union {
+        float   S_s[SA2_BR][SA2_BC + 1];                           // 64 * 65 * 4B = 16,640 B
+        int32_t V_s[SA2_BC4][SA2_D + 4];                           // 16 * 132 * 4B = 8,448 B
+    } u_sv;
+
+    __shared__ float Q_sc_s[SA2_BR];
+    __shared__ float K_sc_s[SA2_BC];
+    __shared__ float P_sc_s[SA2_BR];
+    __shared__ float V_sc_s[SA2_D];
+    __shared__ float M_s[SA2_BR];
+    __shared__ float L_s[SA2_BR];
+    __shared__ float Alpha_s[SA2_BR];
 
     const int bh = blockIdx.y;
-    const int q_block = blockIdx.x * SA_BR;
-    const int tid = threadIdx.x; // 0..127
-    const int q_local = tid >> 2; // 0..31
-    const int sub = tid & 3;      // 0..3 (4 threads cooperate per query row)
-    const int q_idx = q_block + q_local;
-    const bool q_valid = (q_idx < Sq);
+    const int q_block = blockIdx.x * SA2_BR;
+    const int tid = threadIdx.x; // 0..255
+    const int ty = tid >> 4;     // 0..15 -> 4 rows/thread
+    const int tx = tid & 15;     // 0..15 -> 4 keys (Phase 1) or 8 dims (Phase 2)
 
-    // Load Q row slice into registers (8 int32 words per thread = 32 int8 dims)
-    int32_t q_reg[8];
-    float q_sc = 0.0f;
-    if (q_valid) {
-        const int32_t* q_row = Q_p + (static_cast<int64_t>(bh) * Sq + q_idx) * SA_D4;
-        const int4* q4 = reinterpret_cast<const int4*>(q_row + sub * 8);
-        int4 v0 = __ldg(q4);
-        int4 v1 = __ldg(q4 + 1);
-        q_reg[0] = v0.x; q_reg[1] = v0.y; q_reg[2] = v0.z; q_reg[3] = v0.w;
-        q_reg[4] = v1.x; q_reg[5] = v1.y; q_reg[6] = v1.z; q_reg[7] = v1.w;
-        q_sc = Q_scale[static_cast<int64_t>(bh) * Sq + q_idx] * sm_scale;
+    if (tid < SA2_BR) {
+        M_s[tid] = -1e30f;
+        L_s[tid] = 0.0f;
     }
 
-    float o_acc[32];
-    #pragma unroll
-    for (int d = 0; d < 32; ++d) o_acc[d] = 0.0f;
-    float m_i = -1e30f;
-    float l_i = 0.0f;
-
-    const int k_max = causal ? min(Sk, q_block + SA_BR) : Sk;
-    const int32_t* k_base = K_p + static_cast<int64_t>(bh) * Sk * SA_D4;
-    const float* v_base = V + static_cast<int64_t>(bh) * Sk * SA_D;
-    const float* ksc_base = K_scale + static_cast<int64_t>(bh) * Sk;
-
-    for (int kb = 0; kb < k_max; kb += SA_BC) {
-        // Cooperative load of K_s[32][32] (128 threads * 8 int32 = 1024 int32 words = full tile!)
-        int k_r = tid >> 2;
-        int k_g = kb + k_r;
-        int k_w = (tid & 3) * 8;
-        if (k_g < Sk) {
-            const int4* kp4 = reinterpret_cast<const int4*>(k_base + static_cast<int64_t>(k_g) * SA_D4 + k_w);
-            int4 kv0 = __ldg(kp4);
-            int4 kv1 = __ldg(kp4 + 1);
-            K_s[k_r][k_w + 0] = kv0.x; K_s[k_r][k_w + 1] = kv0.y;
-            K_s[k_r][k_w + 2] = kv0.z; K_s[k_r][k_w + 3] = kv0.w;
-            K_s[k_r][k_w + 4] = kv1.x; K_s[k_r][k_w + 5] = kv1.y;
-            K_s[k_r][k_w + 6] = kv1.z; K_s[k_r][k_w + 7] = kv1.w;
-            if ((tid & 3) == 0) Ksc_s[k_r] = ksc_base[k_g];
-        } else {
-            for (int u = 0; u < 8; ++u) K_s[k_r][k_w + u] = 0;
-            if ((tid & 3) == 0) Ksc_s[k_r] = 0.0f;
-        }
-
-        // Cooperative load of V_s[32][128] (128 threads * 32 floats = 4096 floats = full tile!)
-        int v_c = (tid & 3) * 32;
-        if (k_g < Sk) {
-            const float4* vp4 = reinterpret_cast<const float4*>(v_base + static_cast<int64_t>(k_g) * SA_D + v_c);
+    // Quantize Q [64, 128] on the fly ONCE -> transposed Q_s[32][64] (no external Q quant launch!)
+    {
+        int qr = tid >> 2;      // 0..63
+        int qsub = tid & 3;     // 0..3 (32 floats = 8 float4)
+        int qg = q_block + qr;
+        float qf[32];
+        float lmax = 0.0f;
+        if (qg < Sq) {
+            const float4* q4 = reinterpret_cast<const float4*>(
+                Q + (static_cast<int64_t>(bh) * Sq + qg) * SA2_D + qsub * 32
+            );
             #pragma unroll
             for (int u = 0; u < 8; ++u) {
-                float4 vf = __ldg(vp4 + u);
-                V_s[k_r][v_c + u * 4 + 0] = vf.x;
-                V_s[k_r][v_c + u * 4 + 1] = vf.y;
-                V_s[k_r][v_c + u * 4 + 2] = vf.z;
-                V_s[k_r][v_c + u * 4 + 3] = vf.w;
+                float4 v = __ldg(q4 + u);
+                qf[u * 4 + 0] = v.x; lmax = fmaxf(lmax, fabsf(v.x));
+                qf[u * 4 + 1] = v.y; lmax = fmaxf(lmax, fabsf(v.y));
+                qf[u * 4 + 2] = v.z; lmax = fmaxf(lmax, fabsf(v.z));
+                qf[u * 4 + 3] = v.w; lmax = fmaxf(lmax, fabsf(v.w));
+            }
+        } else {
+            #pragma unroll
+            for (int u = 0; u < 32; ++u) qf[u] = 0.0f;
+        }
+        lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 1));
+        lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 2));
+        float inv_sc = (lmax > 1e-8f) ? (127.0f / lmax) : 0.0f;
+        if (qsub == 0) Q_sc_s[qr] = ((lmax > 1e-8f) ? (lmax / 127.0f) : 1.0f) * sm_scale;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            char4 q4b;
+            q4b.x = quant_clip_i8(qf[w * 4 + 0] * inv_sc);
+            q4b.y = quant_clip_i8(qf[w * 4 + 1] * inv_sc);
+            q4b.z = quant_clip_i8(qf[w * 4 + 2] * inv_sc);
+            q4b.w = quant_clip_i8(qf[w * 4 + 3] * inv_sc);
+            Q_s[qsub * 8 + w][qr] = *reinterpret_cast<int32_t*>(&q4b);
+        }
+    }
+    __syncthreads();
+
+    float o_acc[4][8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) o_acc[i][j] = 0.0f;
+
+    const int k_max = causal ? min(Sk, q_block + SA2_BR) : Sk;
+    const int tile_end = (k_max + SA2_BC - 1) / SA2_BC;
+    const int32_t* k_base = K_p + static_cast<int64_t>(bh) * Sk * SA2_D4;
+    const float* ksc_base = K_sc + static_cast<int64_t>(bh) * Sk;
+    const int32_t* v_base = V_p + static_cast<int64_t>(bh) * num_tiles * (SA2_BC4 * SA2_D);
+    const float* vsc_base = V_sc + static_cast<int64_t>(bh) * num_tiles * SA2_D;
+
+    for (int tile = 0; tile < tile_end; ++tile) {
+        int kb = tile * SA2_BC;
+
+        // ---- Step 1: Fast LDG.128 load of K [64, 32] -> transposed K_s[32][64] (2 int4/thread!) ----
+        {
+            int kr = tid >> 2;        // 0..63
+            int kw = (tid & 3) * 8;   // 0, 8, 16, 24
+            int kg = kb + kr;
+            if (kg < Sk) {
+                const int4* kp4 = reinterpret_cast<const int4*>(k_base + static_cast<int64_t>(kg) * SA2_D4 + kw);
+                int4 v0 = __ldg(kp4);
+                int4 v1 = __ldg(kp4 + 1);
+                u_kp.K_s[kw + 0][kr] = v0.x; u_kp.K_s[kw + 1][kr] = v0.y; u_kp.K_s[kw + 2][kr] = v0.z; u_kp.K_s[kw + 3][kr] = v0.w;
+                u_kp.K_s[kw + 4][kr] = v1.x; u_kp.K_s[kw + 5][kr] = v1.y; u_kp.K_s[kw + 6][kr] = v1.z; u_kp.K_s[kw + 7][kr] = v1.w;
+                if ((tid & 3) == 0) K_sc_s[kr] = ksc_base[kg];
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) u_kp.K_s[kw + u][kr] = 0;
+                if ((tid & 3) == 0) K_sc_s[kr] = 0.0f;
             }
         }
         __syncthreads();
 
-        if (q_valid) {
-            int j_end = min(SA_BC, Sk - kb);
-            if (causal) j_end = min(j_end, q_idx - kb + 1);
-            int d_off = sub * 32;
-
-            for (int j = 0; j < j_end; ++j) {
-                int32_t dot = 0;
-                const int32_t* kr = &K_s[j][sub * 8];
+        // ---- Step 2: Phase 1 QK^T via TWO LDS.128 + 4x4 Register-Blocked DP4A (512 DP4A/thread, 8:1!) ----
+        {
+            int32_t s_acc[4][4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
                 #pragma unroll
-                for (int w = 0; w < 8; ++w) {
-                    dot = __dp4a(q_reg[w], kr[w], dot);
+                for (int j = 0; j < 4; ++j) s_acc[i][j] = 0;
+
+            const int r0 = ty * 4;
+            const int c0 = tx * 4;
+            #pragma unroll 8
+            for (int w = 0; w < SA2_D4; ++w) {
+                int4 qv = *reinterpret_cast<const int4*>(&Q_s[w][r0]);       // 1 LDS.128!
+                int4 kv = *reinterpret_cast<const int4*>(&u_kp.K_s[w][c0]);  // 1 LDS.128!
+                int32_t qa[4] = {qv.x, qv.y, qv.z, qv.w};
+                int32_t ka[4] = {kv.x, kv.y, kv.z, kv.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        s_acc[i][j] = __dp4a(qa[i], ka[j], s_acc[i][j]);
+                    }
                 }
-                // 4-thread butterfly sum reduction (only 2 warp shuffles!)
-                dot += __shfl_xor_sync(0xffffffff, dot, 1);
-                dot += __shfl_xor_sync(0xffffffff, dot, 2);
+            }
+            float4 ksv = *reinterpret_cast<const float4*>(&K_sc_s[c0]);
+            float ks[4] = {ksv.x, ksv.y, ksv.z, ksv.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float qs = Q_sc_s[r0 + i];
+                u_sv.S_s[r0 + i][c0 + 0] = static_cast<float>(s_acc[i][0]) * (qs * ks[0]);
+                u_sv.S_s[r0 + i][c0 + 1] = static_cast<float>(s_acc[i][1]) * (qs * ks[1]);
+                u_sv.S_s[r0 + i][c0 + 2] = static_cast<float>(s_acc[i][2]) * (qs * ks[2]);
+                u_sv.S_s[r0 + i][c0 + 3] = static_cast<float>(s_acc[i][3]) * (qs * ks[3]);
+            }
+        }
+        __syncthreads();
 
-                float score = static_cast<float>(dot) * (q_sc * Ksc_s[j]);
-                float m_new = fmaxf(m_i, score);
-                float alpha = expf(m_i - m_new);
-                float p = expf(score - m_new);
-                l_i = l_i * alpha + p;
-                m_i = m_new;
+        // ---- Step 3: Warp-Per-Row Softmax over 64 Keys (2 keys/lane!) + Analytical p_max ----
+        {
+            const int warp_id = tid >> 5; // 0..7
+            const int lane = tid & 31;    // 0..31 -> handles keys (lane) and (lane + 32)
+            const int kg0 = kb + lane;
+            const int kg1 = kb + lane + 32;
 
-                const float* vr = &V_s[j][d_off];
+            #pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                int r = warp_id * 8 + rr;
+                int qg = q_block + r;
+                float s0 = u_sv.S_s[r][lane];
+                float s1 = u_sv.S_s[r][lane + 32];
+                if (kg0 >= Sk || (causal && kg0 > qg)) s0 = -1e30f;
+                if (kg1 >= Sk || (causal && kg1 > qg)) s1 = -1e30f;
+
+                float m_blk = fmaxf(s0, s1);
                 #pragma unroll
-                for (int d = 0; d < 32; ++d) {
-                    o_acc[d] = o_acc[d] * alpha + p * vr[d];
+                for (int off = 16; off > 0; off >>= 1)
+                    m_blk = fmaxf(m_blk, __shfl_xor_sync(0xffffffff, m_blk, off));
+
+                float m_old = M_s[r];
+                float m_new = fmaxf(m_old, m_blk);
+                float alpha = (m_old > -1e29f) ? __expf(m_old - m_new) : 0.0f;
+                float p0 = (s0 > -1e29f) ? __expf(s0 - m_new) : 0.0f;
+                float p1 = (s1 > -1e29f) ? __expf(s1 - m_new) : 0.0f;
+
+                float l_blk = p0 + p1;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    l_blk += __shfl_xor_sync(0xffffffff, l_blk, off);
+
+                // Analytical block max of p: saves an entire 5-shuffle warp reduction!
+                float p_max = (m_blk > -1e29f) ? __expf(m_blk - m_new) : 0.0f;
+                float inv_psc = (p_max > 1e-8f) ? (127.0f / p_max) : 0.0f;
+
+                if (lane == 0) {
+                    M_s[r] = m_new;
+                    L_s[r] = L_s[r] * alpha + l_blk;
+                    Alpha_s[r] = alpha;
+                    P_sc_s[r] = (p_max > 1e-8f) ? (p_max / 127.0f) : 0.0f;
+                }
+
+                // Pack keys 0..31 into P_s[0..7][r] and keys 32..63 into P_s[8..15][r]
+                int32_t q0 = static_cast<int32_t>(quant_clip_i8(p0 * inv_psc)) & 0xFF;
+                int32_t q0_1 = __shfl_down_sync(0xffffffff, q0, 1);
+                int32_t q0_2 = __shfl_down_sync(0xffffffff, q0, 2);
+                int32_t q0_3 = __shfl_down_sync(0xffffffff, q0, 3);
+                int32_t q1 = static_cast<int32_t>(quant_clip_i8(p1 * inv_psc)) & 0xFF;
+                int32_t q1_1 = __shfl_down_sync(0xffffffff, q1, 1);
+                int32_t q1_2 = __shfl_down_sync(0xffffffff, q1, 2);
+                int32_t q1_3 = __shfl_down_sync(0xffffffff, q1, 3);
+                if ((lane & 3) == 0) {
+                    u_kp.P_s[(lane >> 2) + 0][r] = q0 | (q0_1 << 8) | (q0_2 << 16) | (q0_3 << 24);
+                    u_kp.P_s[(lane >> 2) + 8][r] = q1 | (q1_1 << 8) | (q1_2 << 16) | (q1_3 << 24);
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- Step 4: Fast LDG.128 load of V_p[tile, 16, 128] -> V_s[16][128] (2 int4/thread!) ----
+        {
+            int kw0 = tid >> 5;       // 0..7
+            int d4 = (tid & 31) * 4;  // 0, 4, ..., 124
+            const int32_t* vt_base = v_base + static_cast<int64_t>(tile) * (SA2_BC4 * SA2_D);
+            *reinterpret_cast<int4*>(&u_sv.V_s[kw0 + 0][d4]) = __ldg(reinterpret_cast<const int4*>(vt_base + (kw0 + 0) * SA2_D + d4));
+            *reinterpret_cast<int4*>(&u_sv.V_s[kw0 + 8][d4]) = __ldg(reinterpret_cast<const int4*>(vt_base + (kw0 + 8) * SA2_D + d4));
+            if (tid < SA2_D) {
+                V_sc_s[tid] = __ldg(vsc_base + static_cast<int64_t>(tile) * SA2_D + tid);
+            }
+        }
+        __syncthreads();
+
+        // ---- Step 5: Phase 2 PV via LDS.128 + 4x8 Register-Blocked DP4A (512 DP4A/thread!) ----
+        {
+            const int r0 = ty * 4;
+            const int d0 = tx * 8;
+
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float a = Alpha_s[r0 + i];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) o_acc[i][j] *= a;
+            }
+
+            int32_t pv[4][8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) pv[i][j] = 0;
+
+            #pragma unroll 8
+            for (int kw = 0; kw < SA2_BC4; ++kw) {
+                int4 p4 = *reinterpret_cast<const int4*>(&u_kp.P_s[kw][r0]);
+                int4 v0 = *reinterpret_cast<const int4*>(&u_sv.V_s[kw][d0 + 0]);
+                int4 v1 = *reinterpret_cast<const int4*>(&u_sv.V_s[kw][d0 + 4]);
+                int32_t pa[4] = {p4.x, p4.y, p4.z, p4.w};
+                int32_t va[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        pv[i][j] = __dp4a(pa[i], va[j], pv[i][j]);
+                    }
+                }
+            }
+
+            float4 vs0 = *reinterpret_cast<const float4*>(&V_sc_s[d0 + 0]);
+            float4 vs1 = *reinterpret_cast<const float4*>(&V_sc_s[d0 + 4]);
+            float vsc[8] = {vs0.x, vs0.y, vs0.z, vs0.w, vs1.x, vs1.y, vs1.z, vs1.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float psc = P_sc_s[r0 + i];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    o_acc[i][j] += static_cast<float>(pv[i][j]) * (psc * vsc[j]);
                 }
             }
         }
         __syncthreads();
     }
 
-    if (q_valid) {
-        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        float* o_row = O + (static_cast<int64_t>(bh) * Sq + q_idx) * SA_D + sub * 32;
-        float4* o4 = reinterpret_cast<float4*>(o_row);
-        #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            o4[u] = make_float4(
-                o_acc[u * 4 + 0] * inv_l,
-                o_acc[u * 4 + 1] * inv_l,
-                o_acc[u * 4 + 2] * inv_l,
-                o_acc[u * 4 + 3] * inv_l
-            );
-        }
+    const int r0 = ty * 4;
+    const int d0 = tx * 8;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int qg = q_block + r0 + i;
+        if (qg >= Sq) continue;
+        float inv_l = (L_s[r0 + i] > 0.0f) ? (1.0f / L_s[r0 + i]) : 0.0f;
+        float* o_row = O + (static_cast<int64_t>(bh) * Sq + qg) * SA2_D + d0;
+        *reinterpret_cast<float4*>(o_row + 0) = make_float4(
+            o_acc[i][0] * inv_l, o_acc[i][1] * inv_l, o_acc[i][2] * inv_l, o_acc[i][3] * inv_l
+        );
+        *reinterpret_cast<float4*>(o_row + 4) = make_float4(
+            o_acc[i][4] * inv_l, o_acc[i][5] * inv_l, o_acc[i][6] * inv_l, o_acc[i][7] * inv_l
+        );
     }
 }
 
@@ -710,33 +970,51 @@ torch::Tensor dp4a_sage_attn_tiled_fwd_cuda(
     float sm_scale,
     bool causal
 ) {
-    TORCH_CHECK(Q.is_cuda() && Q.size(3) == 128, "Tiled Pascal SageAttention requires CUDA float32 with head_dim=128");
+    TORCH_CHECK(Q.is_cuda() && Q.size(3) == 128, "Pascal DP4A SageAttention-2 requires CUDA float32 with head_dim=128");
     Q = Q.contiguous();
     K = K.contiguous();
     V = V.contiguous();
 
     int64_t B = Q.size(0), H = Q.size(1), Sq = Q.size(2), Sk = K.size(2);
-    auto Q_flat = Q.view({B * H, Sq, 128});
-    auto K_flat = K.view({B * H, Sk, 128});
-    auto V_flat = V.view({B * H, Sk, 128});
+    int64_t BH = B * H;
+    int num_tiles = static_cast<int>((Sk + SA2_BC - 1) / SA2_BC);
 
-    auto [Q_q, Q_sc] = quantize_rowwise_cuda(Q_flat);
-    auto [K_q, K_sc] = quantize_rowwise_cuda(K_flat);
-    auto O_flat = torch::empty_like(Q_flat);
+    auto Q_flat = Q.view({BH, Sq, 128});
+    auto K_flat = K.view({BH, Sk, 128});
+    auto V_flat = V.view({BH, Sk, 128});
 
-    dim3 block(128);
-    dim3 grid((static_cast<int>(Sq) + SA_BR - 1) / SA_BR, static_cast<int>(B * H));
+    // Single fused launch quantizes both K (per-row) & V (per-64-tile per-col) ONCE!
+    auto K_q = torch::empty({BH, Sk, SA2_D4}, Q.options().dtype(torch::kInt32));
+    auto K_sc = torch::empty({BH, Sk}, Q.options().dtype(torch::kFloat32));
+    auto V_q = torch::empty({BH, num_tiles, SA2_BC4, 128}, Q.options().dtype(torch::kInt32));
+    auto V_sc = torch::empty({BH, num_tiles, 128}, Q.options().dtype(torch::kFloat32));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-    dp4a_sage_attn_tiled_d128_fwd_kernel<<<grid, block, 0, stream>>>(
-        reinterpret_cast<const int32_t*>(Q_q.data_ptr<int8_t>()),
-        reinterpret_cast<const int32_t*>(K_q.data_ptr<int8_t>()),
+    quantize_kv_tiles_d128_kernel<<<dim3(num_tiles, static_cast<int>(BH)), 256, 0, stream>>>(
+        K_flat.data_ptr<float>(),
         V_flat.data_ptr<float>(),
-        Q_sc.data_ptr<float>(),
+        K_q.data_ptr<int32_t>(),
         K_sc.data_ptr<float>(),
+        V_q.data_ptr<int32_t>(),
+        V_sc.data_ptr<float>(),
+        static_cast<int>(Sk),
+        num_tiles
+    );
+
+    auto O_flat = torch::empty_like(Q_flat);
+    dim3 block(256);
+    dim3 grid((static_cast<int>(Sq) + SA2_BR - 1) / SA2_BR, static_cast<int>(BH));
+
+    dp4a_sage_attn_v2_d128_fwd_kernel<<<grid, block, 0, stream>>>(
+        Q_flat.data_ptr<float>(),
+        K_q.data_ptr<int32_t>(),
+        V_q.data_ptr<int32_t>(),
+        K_sc.data_ptr<float>(),
+        V_sc.data_ptr<float>(),
         O_flat.data_ptr<float>(),
         static_cast<int>(Sq),
         static_cast<int>(Sk),
+        num_tiles,
         sm_scale,
         causal
     );

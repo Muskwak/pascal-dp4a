@@ -105,20 +105,24 @@ def main() -> None:
             f"{label:<40} | {ms_fp32:8.2f} | {ms_cub:8.2f} | {ms_cus:9.2f} | {speedup:6.2f}x | {cos_fwd:8.5f} | {cos_bwd:8.5f}"
         )
 
-    # 2. Benchmark 32x32 Shared-Memory Tiled Pascal DP4A SageAttention Forward
-    print("\n--- 32x32 SMEM-Tiled Pascal DP4A SageAttention Forward (B=1, H=16, Sq=Sk=1024, D=128, causal=True) ---")
-    B, H, S, D = 1, 16, 1024, 128
-    Q = torch.randn(B, H, S, D, device=dev, dtype=torch.float32)
-    K = torch.randn(B, H, S, D, device=dev, dtype=torch.float32)
-    V = torch.randn(B, H, S, D, device=dev, dtype=torch.float32)
-    sm_scale = 1.0 / math.sqrt(D)
+    # 2. Benchmark Fused Single-Kernel Pascal DP4A SageAttention-2 (BOTH QK^T + PV on DP4A!)
+    print("\n--- Fused Pascal GP102 DP4A SageAttention-2 Forward (B=1, H=16, D=128, causal=True) ---")
+    for S in (1024, 2048, 4096):
+        B, H, D = 1, 16, 128
+        Q = torch.randn(B, H, S, D, device=dev, dtype=torch.float32)
+        K = torch.randn(B, H, S, D, device=dev, dtype=torch.float32)
+        V = torch.randn(B, H, S, D, device=dev, dtype=torch.float32)
+        sm_scale = 1.0 / math.sqrt(D)
 
-    o_ref = F.scaled_dot_product_attention(Q, K, V, is_causal=True)
-    o_dp4a = ext.dp4a_sage_attn_tiled_fwd(Q, K, V, sm_scale, True)
-    cos_attn = F.cosine_similarity(o_ref.flatten(), o_dp4a.flatten(), dim=0).item()
-    ms_sdpa = bench_ms(lambda: F.scaled_dot_product_attention(Q, K, V, is_causal=True), warmup=5, iters=15)
-    ms_sage = bench_ms(lambda: ext.dp4a_sage_attn_tiled_fwd(Q, K, V, sm_scale, True), warmup=5, iters=15)
-    print(f"PyTorch SDPA FP32: {ms_sdpa:.2f} ms | Tiled DP4A SageAttn: {ms_sage:.2f} ms | Speedup: {ms_sdpa/ms_sage:.2f}x | CosSim: {cos_attn:.5f}")
+        o_ref = F.scaled_dot_product_attention(Q, K, V, is_causal=True)
+        o_dp4a = ext.dp4a_sage_attn_tiled_fwd(Q, K, V, sm_scale, True)
+        cos_attn = F.cosine_similarity(o_ref.flatten(), o_dp4a.flatten(), dim=0).item()
+        ms_sdpa = bench_ms(lambda: F.scaled_dot_product_attention(Q, K, V, is_causal=True), warmup=5, iters=12)
+        ms_sage = bench_ms(lambda: ext.dp4a_sage_attn_tiled_fwd(Q, K, V, sm_scale, True), warmup=5, iters=12)
+        print(
+            f"S={S:4d} | PyTorch SDPA FP32: {ms_sdpa:7.2f} ms | GP102 DP4A SageAttn2: {ms_sage:7.2f} ms "
+            f"| Speedup: {ms_sdpa/ms_sage:5.2f}x | CosSim: {cos_attn:.5f}"
+        )
 
     # 3. Benchmark GP102 Fused Causal Conv1D + SiLU (Qwen3.5 DeltaNet layer: B=1, C=4096, L=2048, W=4)
     print("\n--- GP102 Fused Causal Conv1D + SiLU Fwd (B=1, C=4096, L=2048, W=4) ---")

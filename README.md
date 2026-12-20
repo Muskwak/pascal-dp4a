@@ -17,12 +17,16 @@ Measured on Pascal `sm_61` (GTX 1070; scales further on Tesla P40's 30 SMs / 346
 | MLP Down (`2048 × 9216 → 2560`) | `84.31 ms` | `16.54 ms` | **`15.08 ms`** | **`5.59×`** | `0.99995` | `0.99996` |
 | 9B MLP (`2048 × 4096 → 12288`) | `81.93 ms` | `30.50 ms` | **`27.96 ms`** | **`2.93×`** | `0.99995` | `0.99995` |
 
-### Additional Kernels Included
+### Additional Kernels Included (`B=1, H=16, D=128, causal=True`)
 
-| Kernel | PyTorch Reference | `pascal-dp4a` | Speedup | Accuracy |
+| Kernel | PyTorch Reference | **`pascal-dp4a` GP102** | **Speedup** | Accuracy |
 | :--- | :---: | :---: | :---: | :---: |
-| **Fused Causal Conv1D + SiLU** (`C=4096, L=2048, W=4`) | `1.63 ms` | **`0.51 ms`** | **`3.20×`** | `MaxDiff = 2.86e-6` |
-| **32×32 SMEM-Tiled DP4A SageAttention Fwd** (`S=1024, D=128`) | `1.32 ms` (SDPA) | `5.70 ms` | `0.23×` (prototype) | `CosSim = 0.99997` |
+| **64×64 DP4A SageAttention-2 Fwd** (`S=1024`) | `1.36 ms` (SDPA) | **`0.77 ms`** | **`1.75×`** | `CosSim = 0.99991` |
+| **64×64 DP4A SageAttention-2 Fwd** (`S=2048`) | `4.88 ms` (SDPA) | **`2.73 ms`** | **`1.78×`** | `CosSim = 0.99991` |
+| **64×64 DP4A SageAttention-2 Fwd** (`S=4096`) | `19.42 ms` (SDPA) | **`9.58 ms`** | **`2.03×`** | `CosSim = 0.99991` |
+| **Fused Causal Conv1D + SiLU** (`C=4096, L=2048, W=4`) | `1.62 ms` | **`0.49 ms`** | **`3.32×`** | `MaxDiff = 2.86e-6` |
+
+> **Zero $O(S^2)$ Memory:** `dp4a_sage_attn_tiled_fwd` computes **both $QK^T$ and $PV$** via register-blocked `__dp4a` (`4×4` $QK^T$ with dual `LDS.128` + `4×8` $PV$ with triple `LDS.128`), warp-per-row online softmax with analytical `p_max = exp(m_blk - m_new)`, and single-launch fused `K+V` INT8 quantization—eliminating the entire $O(S^2)$ attention matrix while running **1.75×–2.03× faster than PyTorch SDPA**.
 
 ---
 
